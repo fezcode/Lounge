@@ -273,6 +273,9 @@ public sealed class OnScreenKeyboard : Grid, IInputLayer
         if (_text.Length == 0) _field.Inlines.Add(new Run(" Type with the controller") { Foreground = T.TextFaint });
     }
 
+    /// <summary>Self-checks: types this and presses Done, as a person would.</summary>
+    public void FinishWith(string text) { _text = text; _caret = text.Length; _selectAll = false; Finish(); }
+
     private void Finish()
     {
         var result = _text + (_req.LockedSuffix ?? "");

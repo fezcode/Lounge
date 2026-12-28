@@ -350,10 +350,12 @@ public sealed class MainWindow : Window
         }, clock));
     }
 
-    public void Keyboard(KeyboardRequest request, Action<string?> done)
+    public OnScreenKeyboard Keyboard(KeyboardRequest request, Action<string?> done)
     {
         L.Play(UiSound.Open);
-        AddOverlay(new OnScreenKeyboard(request, done));
+        var osk = new OnScreenKeyboard(request, done);
+        AddOverlay(osk);
+        return osk;
     }
 
     public Task<string?> KeyboardAsync(KeyboardRequest request)
@@ -478,9 +480,18 @@ public sealed class MainWindow : Window
         ShowVolume(level, L.Volume.Muted);
     }
 
+    /// <summary>A physical keyboard was used in the last ten minutes (in Lounge or on a web
+    /// page): text fields on web pages then take typing directly, without the on-screen keyboard.</summary>
+    public bool KeyboardInUse => _lastPhysicalKey > 0 && _clock.ElapsedMilliseconds - _lastPhysicalKey < 10 * 60_000;
+    private long _lastPhysicalKey;
+    public void NotePhysicalKeyboard() => _lastPhysicalKey = Math.Max(1, _clock.ElapsedMilliseconds);
+
     private void OnKey(object? sender, KeyEventArgs e)
     {
-        if (!L.Settings.Bool(K.KeyboardFallback) || L.Preview) return;
+        if (L.Preview) return;
+        NotePhysicalKeyboard();
+        if (TopLayer is OnScreenKeyboard board && OskKey(board, e)) { e.Handled = true; return; }
+        if (!L.Settings.Bool(K.KeyboardFallback)) return;
         string? action = e.Key switch
         {
             Key.Up => Act.Up, Key.Down => Act.Down, Key.Left => Act.Left, Key.Right => Act.Right,
@@ -506,6 +517,39 @@ public sealed class MainWindow : Window
         _keyboardUntil = _clock.ElapsedMilliseconds + 60_000;
         _padOverlay.Set(false);
         HandleAction(new ActionEvent(action, ActionPhase.Pressed));
+    }
+
+    /// <summary>A real keyboard on the on-screen keyboard behaves like a keyboard: Enter is
+    /// Done, the arrows move the cursor, Ctrl+V pastes. (The controller keeps the key grid.)</summary>
+    private bool OskKey(OnScreenKeyboard board, KeyEventArgs e)
+    {
+        string? act = e.Key switch
+        {
+            Key.Enter => Act.KeyDone,
+            Key.Left => Act.KeyCursorLeft,
+            Key.Right => Act.KeyCursorRight,
+            Key.Back => Act.KeyBackspace,
+            Key.Escape => Act.Back,
+            _ => null,
+        };
+        if (act is not null) { board.Handle(new ActionEvent(act, ActionPhase.Pressed)); return true; }
+        if (e.KeySymbol is { Length: 1 } sym && !char.IsControl(sym[0]) && !e.KeyModifiers.HasFlag(KeyModifiers.Control)) { board.TypeFromKeyboard(sym); return true; }
+        if (e.Key == Key.V && e.KeyModifiers.HasFlag(KeyModifiers.Control))
+        {
+            _ = Paste(board);
+            return true;
+        }
+        return false;
+
+        async Task Paste(OnScreenKeyboard b)
+        {
+            try
+            {
+                if (Clipboard is { } clip && await clip.GetTextAsync() is { Length: > 0 } text)
+                    b.TypeFromKeyboard(text.Replace("\r", "").Replace("\n", " "));
+            }
+            catch (Exception) { }
+        }
     }
 
     // ------------------------------------------------------------------ controller mouse
@@ -636,7 +680,19 @@ public sealed class MainWindow : Window
     /// running (or just starting), Lounge is windowed, or the setting is off.</summary>
     private bool KeepsOnTop =>
         !_windowed && L.Settings.Bool(K.AlwaysOnTop) && L.Dormant.Mode != ShellMode.Dormant &&
-        _clock.ElapsedMilliseconds >= _handOverUntil;
+        _clock.ElapsedMilliseconds >= _handOverUntil && !_systemDialog;
+
+    private bool _systemDialog;
+
+    /// <summary>A web page opened a Windows window of its own (a passkey: "Sign in with
+    /// iPhone" shows a QR code to scan): Lounge stops keeping itself on top so that window
+    /// can be seen, and goes back on top when it closes.</summary>
+    public void SystemDialog(bool open)
+    {
+        _systemDialog = open;
+        var onTop = KeepsOnTop;
+        if (Topmost != onTop) Topmost = onTop;
+    }
 
     private void ReturnFromApp()
     {

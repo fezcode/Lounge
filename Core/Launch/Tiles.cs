@@ -80,7 +80,7 @@ public sealed class TileStore
 
     /// <summary>One-time changes to saved tiles, recorded beside tiles.json so each runs
     /// once and a later choice by the user (removing a tile, switching it back) sticks.</summary>
-    private static readonly string[] Migrations = ["logos", "prime-inside", "hbomax", "starfall", "hellgate-gone", "browser", "bells-and-lamps-gone", "spotify-gone"];
+    private static readonly string[] Migrations = ["logos", "prime-inside", "hbomax", "starfall", "hellgate-gone", "browser", "bells-and-lamps-gone", "spotify-gone", "appletv", "tv-agent-tizen9"];
 
     private string MigrationsPath => Path.ChangeExtension(_path, ".migrations");
 
@@ -155,6 +155,18 @@ public sealed class TileStore
             if (done.Add("bells-and-lamps-gone"))
                 tiles.RemoveAll(t => t.Kind == TileKind.Builtin && t.Target is "bellringer" or "lamplighter");
             if (done.Add("spotify-gone")) tiles.RemoveAll(t => t.Id == "spotify" && t.Kind == TileKind.Web);
+            // 1.0.33: Apple TV joins the streaming tiles, after HBO Max (or Prime Video).
+            if (done.Add("appletv") && !tiles.Any(t => t.Id == "appletv" || t.Target.Contains("tv.apple.com", StringComparison.OrdinalIgnoreCase)))
+            {
+                var after = tiles.FindIndex(t => t.Id == "hbomax");
+                if (after < 0) after = tiles.FindIndex(t => t.Id == "prime");
+                var at = after >= 0 ? after + 1 : tiles.FindLastIndex(t => t.IsWeb && !t.IsBrowser) + 1;
+                tiles.Insert(at > 0 ? at : tiles.Count, Defaults().Single(d => d.Id == "appletv"));
+            }
+            // YouTube warned "This device no longer fully supports YouTube" while Lounge claimed
+            // to be a 2021 TV (Tizen 6.0). Tiles store the identity, so move the saved ones too.
+            if (done.Add("tv-agent-tizen9"))
+                foreach (var t in tiles.Where(t => t.UserAgent == RetiredTvUserAgent)) t.UserAgent = TvUserAgent;
             if (done.Count != before) { WriteMigrations(done); migrated = true; }
             return tiles;
         }
@@ -180,10 +192,14 @@ public sealed class TileStore
         if (!Uri.TryCreate(url, UriKind.Absolute, out var u)) return null;
         var host = u.Host.ToLowerInvariant();
         bool Is(string domain) => host == domain || host.EndsWith("." + domain);
-        return Is("primevideo.com") ? "prime" : Is("netflix.com") ? "netflix" : Is("hbomax.com") ? "hbomax" : null;
+        return Is("primevideo.com") ? "prime" : Is("netflix.com") ? "netflix" : Is("hbomax.com") ? "hbomax" : Is("tv.apple.com") ? "appletv" : null;
     }
 
+    /// <summary>A 2025 Samsung TV (Tizen 9). When YouTube starts calling it too old, move it
+    /// to a newer one and add a migration for the tiles that saved this one.</summary>
     public const string TvUserAgent =
+        "Mozilla/5.0 (SMART-TV; LINUX; Tizen 9.0) AppleWebKit/537.36 (KHTML, like Gecko) 120.0.6099.5/9.0 TV Safari/537.36";
+    private const string RetiredTvUserAgent =
         "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) 76.0.3809.146/6.0 TV Safari/537.36";
 
     public static List<Tile> Defaults() =>
@@ -196,6 +212,7 @@ public sealed class TileStore
         new() { Id = "disney", Kind = TileKind.Web, Name = "Disney+", Target = "https://www.disneyplus.com/", Color = "#113CCF", AllowMouse = true },
         new() { Id = "prime", Kind = TileKind.Web, Name = "Prime Video", Target = "https://www.primevideo.com/", Color = "#1A98FF", AllowMouse = true, Logo = "prime" },
         new() { Id = "hbomax", Kind = TileKind.Web, Name = "HBO Max", Target = "https://play.hbomax.com/", Color = "#0047FF", AllowMouse = true, Logo = "hbomax" },
+        new() { Id = "appletv", Kind = TileKind.Web, Name = "Apple TV", Target = "https://tv.apple.com/", Color = "#1D1D1F", AllowMouse = true, Logo = "appletv" },
         new() { Id = "twitch", Kind = TileKind.Web, Name = "Twitch", Target = "https://www.twitch.tv/", Color = "#9146FF", AllowMouse = true },
         new() { Id = "browser", Kind = TileKind.Builtin, Name = "Browser", Target = "browser", Color = "#2F6FEB" },
     ];

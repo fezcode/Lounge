@@ -273,6 +273,32 @@ public class LaunchTests
     }
 
     [Fact]
+    public void Apple_TV_opens_inside_Lounge_after_HBO_Max_and_joins_saved_tiles_once()
+    {
+        var defaults = TileStore.Defaults();
+        var apple = defaults.Single(t => t.Id == "appletv");
+        Assert.Equal(defaults.FindIndex(t => t.Id == "hbomax") + 1, defaults.IndexOf(apple));
+        Assert.True(apple.IsWeb && !apple.OpenExternally && apple.AllowMouse);
+        Assert.Equal("appletv", apple.Logo);
+        Assert.Equal("appletv", TileStore.LogoFor("https://tv.apple.com/us/show/x"));
+        Assert.Null(TileStore.LogoFor("https://www.apple.com/"));
+
+        // A 1.0.31 setup: every earlier migration done, no Apple TV yet.
+        using var dir = new TempDir();
+        var path = dir.File("tiles.json");
+        var json = new System.Text.Json.JsonSerializerOptions { Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() } };
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(defaults.Where(t => t.Id != "appletv").ToList(), json));
+        File.WriteAllLines(Path.ChangeExtension(path, ".migrations"), ["logos", "game-logos", "prime-inside", "hbomax", "starfall", "hellgate-gone", "browser", "bells-and-lamps-gone", "spotify-gone"]);
+        var store = new TileStore(path);
+        var web = store.Web.Select(t => t.Id).ToList();
+        Assert.Equal(web.IndexOf("hbomax") + 1, web.IndexOf("appletv"));
+
+        // Removed by the user, it stays removed.
+        store.Remove("appletv");
+        Assert.Null(new TileStore(path).Find("appletv"));
+    }
+
+    [Fact]
     public void Tiles_saved_before_1_0_16_move_Prime_inside_and_gain_HBO_Max_once()
     {
         using var dir = new TempDir();

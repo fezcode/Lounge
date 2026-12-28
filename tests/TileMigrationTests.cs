@@ -93,4 +93,33 @@ public class TileMigrationTests
         Assert.NotNull(store.Find("twitch"));
         Assert.DoesNotContain(TileStore.Defaults(), t => t.Id == "spotify");
     }
+
+    [Fact]
+    public void The_retired_TV_identity_is_replaced_once_and_custom_ones_stay()
+    {
+        const string retired = "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) 76.0.3809.146/6.0 TV Safari/537.36";
+        Assert.NotEqual(retired, TileStore.TvUserAgent);
+        using var dir = new TempDir();
+        var path = dir.File("tiles.json");
+        // A 1.0.32 setup: YouTube and a site switched to its TV version carry the old identity.
+        var saved = TileStore.Defaults();
+        saved.Single(t => t.Id == "youtube").UserAgent = retired;
+        saved.Single(t => t.Id == "twitch").UserAgent = retired;
+        saved.Single(t => t.Id == "disney").UserAgent = "My own agent";
+        var json = new System.Text.Json.JsonSerializerOptions { Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() } };
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(saved, json));
+        File.WriteAllLines(Path.ChangeExtension(path, ".migrations"), ["logos", "game-logos", "prime-inside", "hbomax", "starfall", "hellgate-gone", "browser", "bells-and-lamps-gone", "spotify-gone", "appletv"]);
+
+        var store = new TileStore(path);
+        Assert.Equal(TileStore.TvUserAgent, store.Find("youtube")!.UserAgent);
+        Assert.Equal(TileStore.TvUserAgent, store.Find("twitch")!.UserAgent);
+        Assert.Equal("My own agent", store.Find("disney")!.UserAgent);
+        Assert.Equal("", store.Find("netflix")!.UserAgent);
+
+        // Once only: an identity chosen later stays.
+        var youtube = store.Find("youtube")!.Clone();
+        youtube.UserAgent = retired;
+        store.Update(youtube);
+        Assert.Equal(retired, new TileStore(path).Find("youtube")!.UserAgent);
+    }
 }

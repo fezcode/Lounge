@@ -206,6 +206,8 @@ public sealed class WebScreen : Screen
             try { await pad.Install(); } catch (Exception) { }
             if (SelfCheck.Active)
             {
+                if (Environment.GetEnvironmentVariable("LOUNGE_WEB_NOPASSKEY") is not null)
+                    await c.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("window.__loungeNoPasskey = true;");
                 await c.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
                     "window.__loungeErrors = []; const ce = console.error; console.error = (...a) => { window.__loungeErrors.push('console: ' + a.map(String).join(' ').slice(0, 200)); ce.apply(console, a); };" +
                     "addEventListener('error', e => window.__loungeErrors.push('error: ' + e.message)); addEventListener('unhandledrejection', e => window.__loungeErrors.push('rejection: ' + String(e.reason).slice(0, 200)));");
@@ -394,6 +396,9 @@ public sealed class WebScreen : Screen
     }
 
     /// <summary>LOUNGE_SELFCHECK: what the embedded browser can do on this machine.</summary>
+    /// <summary>For self-check scripts: querySelectorAll that also looks inside web components.</summary>
+    private const string DeepJs = "var deepAll = (root, sel, out = []) => { root.querySelectorAll(sel).forEach(e => out.push(e)); root.querySelectorAll('*').forEach(e => { if (e.shadowRoot) deepAll(e.shadowRoot, sel, out); }); return out; };";
+
     private async Task ReportSelfCheck(CoreWebView2Controller c, bool loaded)
     {
         if (_reported) return;
@@ -425,6 +430,62 @@ public sealed class WebScreen : Screen
             else if (step == "accept") { await pad.Accept(); await Task.Delay(1500); }
             else if (step.StartsWith("zoom:")) { SetZoom(double.Parse(step[5..], System.Globalization.CultureInfo.InvariantCulture)); await Task.Delay(1200); }
             else if (step.StartsWith("move:")) { var p = step.Split(':'); pad.MovePointer(double.Parse(p[1]), double.Parse(p[2])); await Task.Delay(400); }
+            else if (step.StartsWith("clicktext:"))
+            {
+                // A real pointer click on the button or link with this text, inside web components too.
+                var js = DeepJs + "(() => { const want = " + System.Text.Json.JsonSerializer.Serialize(step[10..].ToLowerInvariant()) + "; " +
+                         "const el = deepAll(document, 'button,a,[role=button]').find(e => (e.textContent || '').trim().toLowerCase() === want && e.getBoundingClientRect().width > 0); " +
+                         "if (!el) return ''; const b = el.getBoundingClientRect(); return (b.left + b.width / 2) + ',' + (b.top + b.height / 2); })()";
+                var at = Eval(await c.CoreWebView2.ExecuteScriptAsync(js));
+                if (at.Contains(','))
+                {
+                    var r = at.Split(',').Select(v => double.Parse(v, System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+                    pad.MovePointer(-10000, -10000);
+                    pad.MovePointer(r[0], r[1]);
+                    await Task.Delay(400);
+                    await pad.Click();
+                }
+                walk.Add(step + " at " + (at.Length > 0 ? at : "(not found)"));
+                await Task.Delay(700);
+                continue;
+            }
+            else if (step.StartsWith("frameclick:"))
+            {
+                // Click (from script) the button whose text contains this, in whichever frame has it.
+                var js = DeepJs + "(() => { const want = " + System.Text.Json.JsonSerializer.Serialize(step[11..].ToLowerInvariant()) + "; " +
+                         "const el = deepAll(document, 'button,a,[role=button]').find(e => (((e.textContent || '') + ' ' + (e.getAttribute('aria-label') || '')).trim().toLowerCase().includes(want)) && e.getBoundingClientRect().width > 0); " +
+                         "if (!el) return location.host + ' has: ' + deepAll(document, 'button,a,[role=button]').filter(e => e.getBoundingClientRect().width > 0).map(e => ((e.textContent || '').trim() || e.getAttribute('aria-label') || e.title || e.id || e.className || '?').replace(/\\s+/g, ' ').slice(0, 30)).slice(0, 20).join(' / '); " +
+                         "el.click(); return 'CLICKED ' + location.host + ': ' + (el.textContent || '').trim().slice(0, 40); })()";
+                var hits = new List<string> { Eval(await c.CoreWebView2.ExecuteScriptAsync(js)) };
+                foreach (var f in _frames.ToList())
+                    try { hits.Add(Eval(await f.ExecuteScriptAsync(js))); } catch (Exception e) when (e is InvalidOperationException or COMException) { }
+                walk.Add(step + " -> " + string.Join(" ; ", hits.Where(h => h.Length > 0)));
+                await Task.Delay(3000);
+                continue;
+            }
+            else if (step == "framefocus")
+            {
+                // Focus the first text field in whichever frame has one, as a click would.
+                const string js = DeepJs + "(() => { const el = deepAll(document, 'input').find(i => !/^(hidden|password|checkbox|radio|submit|button)$/i.test(i.type) && i.getBoundingClientRect().width > 0); " +
+                                  "if (!el) return location.host + ': none'; el.focus(); return location.host + ': ' + el.type + ' ' + (el.id || el.name || el.getAttribute('aria-label') || ''); })()";
+                var found = new List<string> { Eval(await c.CoreWebView2.ExecuteScriptAsync(js)) };
+                foreach (var f in _frames.ToList())
+                    try { found.Add(Eval(await f.ExecuteScriptAsync(js))); } catch (Exception e) when (e is InvalidOperationException or COMException) { found.Add("unreachable"); }
+                walk.Add("framefocus -> " + string.Join(" ; ", found));
+                await Task.Delay(1500);   // the page's focus report reaches Lounge on the next drain
+                continue;
+            }
+            else if (step.StartsWith("type:")) { await pad.InsertText(step[5..]); await Task.Delay(700); }
+            else if (step.StartsWith("clickat:"))
+            {
+                // A real pointer click at page coordinates, as the left stick and A would.
+                var p = step.Split(':');
+                pad.MovePointer(-10000, -10000);
+                pad.MovePointer(double.Parse(p[1], System.Globalization.CultureInfo.InvariantCulture), double.Parse(p[2], System.Globalization.CultureInfo.InvariantCulture));
+                await Task.Delay(400);
+                await pad.Click();
+                await Task.Delay(1500);
+            }
             else if (step == "jsclick") { await c.CoreWebView2.ExecuteScriptAsync("(document.querySelector('.zylon-focus') || document.activeElement).click()"); await Task.Delay(700); }
             else if (step == "mouse")
             {
@@ -438,6 +499,14 @@ public sealed class WebScreen : Screen
             else { await pad.Key(step); await Task.Delay(700); }
             walk.Add(step + " -> " + (step == "accept" ? "paused=" + Eval(await c.CoreWebView2.ExecuteScriptAsync("window.__lounge.paused()")) + " " : "") + (step.StartsWith("nav:") || step.StartsWith("zoom:") ? pad.Measured + " ring@" + Eval(await c.CoreWebView2.ExecuteScriptAsync("window.__lounge.navCentre()")) + " " : "") + Eval(await c.CoreWebView2.ExecuteScriptAsync("(() => { const all = document.querySelectorAll('.zylon-focus'); const e = all.length ? all[all.length - 1] : document.activeElement; return e ? (e.innerText || e.tagName).replace(/\\s+/g, ' ').slice(0, 40) : '' })()")));
         }
+        // Every frame: where it is from, whether Lounge's script is in it, and its fields
+        // (inside web components too; never a password's contents).
+        const string framesJs = DeepJs + "location.host + ' lounge=' + !!window.__lounge + ' modal=' + !!document.querySelector('dialog:modal') + ' focus=' + document.hasFocus() + ' inputs=' + " +
+                                "deepAll(document, 'input').filter(i => i.type !== 'hidden').map(i => { const b = i.getBoundingClientRect(); return i.type + ':' + (i.type === 'password' ? '***' : i.value) + '@' + Math.round(b.left) + ',' + Math.round(b.top) + ' ' + Math.round(b.width) + 'x' + Math.round(b.height) + (document.activeElement === i || (i.getRootNode() !== document && i.getRootNode().activeElement === i) ? ' [focused]' : ''); }).join('|') + " +
+                                "' frames=' + deepAll(document, 'iframe').map(f => { const b = f.getBoundingClientRect(); let h = ''; try { h = new URL(f.src).host; } catch (e) { h = f.src.slice(0, 20); } return h + '@' + Math.round(b.left) + ',' + Math.round(b.top) + ' ' + Math.round(b.width) + 'x' + Math.round(b.height) + ' vis=' + getComputedStyle(f).visibility + '/' + getComputedStyle(f).opacity; }).join('|')";
+        var frameReport = new List<string> { Eval(await c.CoreWebView2.ExecuteScriptAsync(framesJs)) };
+        foreach (var f in _frames.ToList())
+            try { frameReport.Add(Eval(await f.ExecuteScriptAsync(framesJs))); } catch (Exception e) when (e is InvalidOperationException or COMException) { frameReport.Add("unreachable"); }
         // LOUNGE_WEB_EVAL: an expression to report after the walk (what the page looks like then).
         var probe = Environment.GetEnvironmentVariable("LOUNGE_WEB_EVAL") is { Length: > 0 } expr ? Eval(await c.CoreWebView2.ExecuteScriptAsync(expr)) : null;
         // LOUNGE_WEB_ALLOFF: run AllOff as View > Extensions would.
@@ -464,7 +533,7 @@ public sealed class WebScreen : Screen
         var hdcp = await EvalPromise(c.CoreWebView2, HdcpProbe, 15000);
         Lounge.Shell.SelfCheck.Report("web", new
         {
-            loaded, title, gamepadApi, padsVisibleToPage = pads, drm, drmMatrix, hdcp, allOff, probe, frames = _frames.Count, extensions,
+            loaded, title, gamepadApi, padsVisibleToPage = pads, drm, drmMatrix, hdcp, allOff, probe, frames = _frames.Count, frameReport, extensions,
             pointerMode = pad.PointerMode, injected, keysReceived = keys, focusBefore, focusAfter, trustedClicks = clicks, appBridge, video, text, walk, geometry = _host.Geometry(), pointerArea = pad.Measured, failedRequests = _failedRequests.ToArray().TakeLast(60).ToList(),
             errors = Eval(await c.CoreWebView2.ExecuteScriptAsync("(window.__loungeErrors || []).slice(-15).join(' | ')")),
             userAgent = Eval(await c.CoreWebView2.ExecuteScriptAsync("navigator.userAgent")),
@@ -638,9 +707,21 @@ public sealed class WebScreen : Screen
             var kind = r.GetProperty("kind").GetString();
             if (kind == "diag") { _diag?.Write(r.GetProperty("line").GetString() ?? ""); return; }
             if (kind == "size") { _pad?.Resized(r.GetProperty("w").GetDouble(), r.GetProperty("h").GetDouble()); return; }
+            if (kind == "physical") { L.Window.NotePhysicalKeyboard(); return; }
+            if (kind == "passkey")
+            {
+                var on = r.GetProperty("on").GetBoolean();
+                var error = r.TryGetProperty("error", out var er) ? er.GetString() : null;
+                Log.Write($"web: {_tile.Name}: passkey sign-in {(on ? "started" : "finished")}{(string.IsNullOrEmpty(error) ? "" : " with " + error)}");
+                L.Window.SystemDialog(on);
+                if (on) _ = _pad?.Hint("Finish signing in on the Windows window (scan its code with your phone)", 8000);
+                return;
+            }
+            if (kind == "text") Log.Write($"web: {_tile.Name}: a text field took focus ({r.GetProperty("label").GetString()}); pointer mode {_pad?.PointerMode}");
             if (kind != "text" || _pad is not { PointerMode: true }) return;
             var password = r.TryGetProperty("password", out var pw) && pw.GetBoolean();
-            Type(r.GetProperty("label").GetString() ?? "", password ? "" : r.GetProperty("value").GetString() ?? "", r.GetProperty("search").GetBoolean(), password);
+            Type(r.GetProperty("label").GetString() ?? "", password ? "" : r.GetProperty("value").GetString() ?? "", r.GetProperty("search").GetBoolean(), password,
+                r.TryGetProperty("id", out var id) ? id.GetString() : null, oneChar: r.TryGetProperty("max", out var mx) && mx.GetInt32() == 1);
         }
         catch (Exception e) when (e is System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException) { }
     }
@@ -650,34 +731,64 @@ public sealed class WebScreen : Screen
     private async Task TypeIntoFocused(CoreWebView2 web)
     {
         string label = "", value = "";
+        string? field = null;
         var password = false;
+        var oneChar = false;
         try
         {
-            var json = System.Text.Json.JsonSerializer.Deserialize<string>(await web.ExecuteScriptAsync("window.__lounge ? window.__lounge.focused() : ''"));
+            // The field can be in a frame (a sign-in form from another site): ask each.
+            const string ask = "window.__lounge ? window.__lounge.focused() : ''";
+            var json = System.Text.Json.JsonSerializer.Deserialize<string>(await web.ExecuteScriptAsync(ask));
+            var seen = new List<string>();
+            foreach (var frame in _frames.ToList())
+            {
+                if (!string.IsNullOrEmpty(json)) break;
+                try
+                {
+                    json = System.Text.Json.JsonSerializer.Deserialize<string>(await frame.ExecuteScriptAsync(ask));
+                    seen.Add(System.Text.Json.JsonSerializer.Deserialize<string>(await frame.ExecuteScriptAsync("location.host + (window.__lounge ? '' : ' (no Lounge script)')")) ?? "?");
+                }
+                catch (Exception e) when (e is InvalidOperationException or COMException) { seen.Add("unreachable"); }
+            }
+            Log.Write($"web: {_tile.Name}: Y to type; field {(string.IsNullOrEmpty(json) ? "not found" : "found")}; frames asked: {string.Join(", ", seen)}");
             if (!string.IsNullOrEmpty(json))
             {
                 using var doc = System.Text.Json.JsonDocument.Parse(json);
                 label = doc.RootElement.GetProperty("label").GetString() ?? "";
                 password = doc.RootElement.GetProperty("password").GetBoolean();
                 value = password ? "" : doc.RootElement.GetProperty("value").GetString() ?? "";
+                field = doc.RootElement.TryGetProperty("id", out var id) ? id.GetString() : null;
+                oneChar = doc.RootElement.TryGetProperty("max", out var mx) && mx.GetInt32() == 1;
             }
         }
         catch (Exception e) when (e is System.Text.Json.JsonException or InvalidOperationException or KeyNotFoundException or ArgumentException) { }
-        Type(label, value, search: false, password);
+        Type(label, value, search: false, password, field, asked: true, oneChar: oneChar);
     }
 
     /// <summary>The controller keyboard for whatever text field has focus in the page. The
     /// typed text replaces the field's value; search fields are submitted.</summary>
-    private void Type(string label, string value, bool search, bool password = false)
+    /// <param name="field">The page's name for the field (see WebPad's remember): focus goes back to it before the text goes in.</param>
+    /// <param name="asked">Y asked for it: always the on-screen keyboard.</param>
+    /// <param name="oneChar">A box for one character, like each digit of a verification code:
+    /// the whole code is typed once and goes in a character at a time, as the page moves on.</param>
+    private void Type(string label, string value, bool search, bool password = false, string? field = null, bool asked = false, bool oneChar = false)
     {
         if (_typing || Environment.TickCount64 < _typeQuietUntil || _pad is not { } pad) return;
+        // Someone typing on a real keyboard types straight into the page.
+        if (!asked && L.Window.KeyboardInUse && !SelfCheck.Active)
+        {
+            _ = pad.Hint("Type with your keyboard  ·  Y: on-screen keyboard", 3000);
+            return;
+        }
         _typing = true;
-        var title = password ? "Password" : string.IsNullOrWhiteSpace(label) ? $"Type into {_tile.Name}" : label.Trim();
-        L.Window.Keyboard(new KeyboardRequest(title, password ? "" : value, SelectAll: false, Secret: password), text =>
+        var title = password ? "Password" : oneChar ? "Type the whole code" : string.IsNullOrWhiteSpace(label) ? $"Type into {_tile.Name}" : label.Trim();
+        Log.Write($"web: {_tile.Name}: keyboard opened ({(password ? "password" : title)})");
+        void Done(string? text)
         {
             _typing = false;
-            // Showing the page again re-focuses the field; don't open the keyboard again for that.
-            _typeQuietUntil = Environment.TickCount64 + 1500;
+            // Showing the page again re-focuses the field; don't open the keyboard again for that
+            // (nor for each box a code moves through).
+            _typeQuietUntil = Environment.TickCount64 + 1500 + (oneChar && text is not null ? text.Length * 250 : 0);
             if (text is null) return;
             DispatcherTimer.RunOnce(async () =>
             {
@@ -685,13 +796,41 @@ public sealed class WebScreen : Screen
                 if (web is null) return;
                 try
                 {
-                    await web.ExecuteScriptAsync("(() => { const el = document.activeElement; if (!el) return; if (el.select) el.select(); else document.execCommand('selectAll'); })()");
-                    await pad.InsertText(text);
+                    // Back to the field the keyboard was for (a page can move focus meanwhile),
+                    // then whichever frame has it selects its text, so the typing replaces it.
+                    if (field is not null)
+                    {
+                        var refocus = $"window.__lounge && window.__lounge.refocus && window.__lounge.refocus({System.Text.Json.JsonSerializer.Serialize(field)})";
+                        await web.ExecuteScriptAsync(refocus);
+                        foreach (var frame in _frames.ToList())
+                            try { await frame.ExecuteScriptAsync(refocus); }
+                            catch (Exception e) when (e is InvalidOperationException or COMException) { }
+                        await Task.Delay(60);
+                    }
+                    const string select = "window.__lounge && window.__lounge.selectFocused()";
+                    await web.ExecuteScriptAsync(select);
+                    foreach (var frame in _frames.ToList())
+                        try { await frame.ExecuteScriptAsync(select); }
+                        catch (Exception e) when (e is InvalidOperationException or COMException) { }
+                    if (oneChar && text.Length > 1)
+                    {
+                        // One character per box; the page moves focus to the next box after each.
+                        foreach (var ch in text.Where(c => !char.IsWhiteSpace(c)))
+                        {
+                            await pad.InsertText(ch.ToString());
+                            await Task.Delay(150);
+                        }
+                    }
+                    else await pad.InsertText(text);
                     if (search && text.Length > 0) await pad.Key("Enter");
                 }
                 catch (Exception) { }
             }, TimeSpan.FromMilliseconds(300));
-        });
+        }
+        var osk = L.Window.Keyboard(new KeyboardRequest(title, password || oneChar ? "" : value, SelectAll: false, Secret: password), Done);
+        // Self-checks answer the real keyboard with LOUNGE_WEB_TYPE and press Done.
+        if (SelfCheck.Active && Environment.GetEnvironmentVariable("LOUNGE_WEB_TYPE") is { } typed)
+            DispatcherTimer.RunOnce(() => osk.FinishWith(typed), TimeSpan.FromMilliseconds(1200));
     }
 
     /// <summary>The browser's address bar: the controller keyboard, starting from the

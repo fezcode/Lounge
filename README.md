@@ -81,7 +81,7 @@ button brings the menu back. [Watch it with sound](docs/media/waiting-screen.mp4
   Now Playing, a queue, shuffle and repeat. It keeps playing while you browse.
 - **Ambient music** like a console home screen: soft, original, generated per
   theme (or your own folder), fading out whenever anything else plays.
-- **Web.** YouTube's TV interface, Netflix, Disney+, Prime Video, HBO Max and Twitch tiles
+- **Web.** YouTube's TV interface, Netflix, Disney+, Prime Video, HBO Max, Apple TV and Twitch tiles
   run inside Lounge, and pages read the controller themselves. If a service
   refuses protected video in the embedded view, one choice opens it in your
   full browser.

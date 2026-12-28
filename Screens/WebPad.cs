@@ -57,8 +57,11 @@ public sealed class WebPad
             if (q.length < 500) q.push(JSON.stringify(o));
           };
           let ptr, hint, timer, show = false;
+          // An open modal dialog (or popover) is drawn above everything else on the page, so the
+          // pointer and hints go inside it while it is open (Apple TV's sign-in is one).
+          const topLayer = () => { try { return document.querySelector('dialog:modal, :popover-open'); } catch (e) { return null; } };
           const ensure = () => {
-            const host = document.body || document.documentElement;
+            const host = topLayer() || document.body || document.documentElement;
             if (!host) return false;
             if (!ptr) {
               ptr = document.createElement('div');
@@ -74,6 +77,9 @@ public sealed class WebPad
             return true;
           };
           L.mode = (pointer, x, y) => { show = pointer; if (!ensure()) return; ptr.style.display = pointer && !ringOn ? 'block' : 'none'; if (!pointer) navHide(); ptr.style.left = x + 'px'; ptr.style.top = y + 'px'; };
+          // Lounge says where the pointer is as it moves it: over a frame from another site the
+          // page itself hears no mouse movement, and the pointer would stop.
+          L.at = (x, y) => { if (show && ensure()) { ptr.style.left = x + 'px'; ptr.style.top = y + 'px'; } };
           L.press = down => { if (ensure()) ptr.style.transform = down ? 'scale(.72)' : ''; };
           L.hint = (text, ms) => { if (!ensure()) return; hint.textContent = text; hint.style.opacity = 1; clearTimeout(timer); timer = setTimeout(() => hint.style.opacity = 0, ms || 5000); };
           L.size = () => innerWidth + ',' + innerHeight;
@@ -104,12 +110,44 @@ public sealed class WebPad
             clearTimeout(volTimer);
             volTimer = setTimeout(() => vol.style.opacity = 0, 1600);
           };
+          // The element that really has focus: sign-in forms (Apple's among them) put their
+          // fields inside web components, where document.activeElement is only the component.
+          const deep = () => {
+            let a = document.activeElement;
+            while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+            return a;
+          };
+          // Only a field a person can see: Apple's sign-in keeps a hidden copy of its email field
+          // in a zero-height frame and moves focus there for a moment after each click.
+          const visible = el => {
+            const b = el.getBoundingClientRect();
+            return innerWidth > 0 && innerHeight > 0 && b.width > 0 && b.height > 0 && b.bottom > 0 && b.top < innerHeight;
+          };
+          // Fields the keyboard was opened for, so the typing goes back to the same one.
+          const fields = new Map();
+          let fieldSeq = 0;
+          const remember = el => {
+            const id = 'f' + (++fieldSeq) + Math.random().toString(36).slice(2, 8);
+            fields.set(id, el);
+            if (fields.size > 8) fields.delete(fields.keys().next().value);
+            return id;
+          };
+          L.refocus = id => { const el = fields.get(id); if (!el || !el.isConnected) return false; el.focus(); return true; };
           // What kind of field has focus, for the controller keyboard (never a password's contents).
           L.focused = () => {
-            const el = document.activeElement;
-            if (!el || !(el.isContentEditable || el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) return '';
+            if (window !== window.top && !document.hasFocus()) return '';   // a frame answers only when it has the focus
+            const el = deep();
+            if (!el || !(el.isContentEditable || el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') || !visible(el)) return '';
             const password = el.type === 'password';
-            return JSON.stringify({ label: el.getAttribute('aria-label') || el.placeholder || el.name || '', value: password ? '' : (el.value || ''), password });
+            return JSON.stringify({ label: el.getAttribute('aria-label') || el.placeholder || el.name || '', value: password ? '' : (el.value || ''), password, id: remember(el), max: el.maxLength > 0 ? el.maxLength : 0 });
+          };
+          // Selects the focused field's text so typing replaces it. Only in the frame that has
+          // focus, and only a field: never the whole page.
+          L.selectFocused = () => {
+            if (window !== window.top && !document.hasFocus()) return;
+            const el = deep();
+            if (el && el.select) el.select();
+            else if (el && el.isContentEditable) document.execCommand('selectAll');
           };
           // ---- D-pad navigation: a ring moves between the things a mouse could click, and
           // the pointer follows it (so hover menus open). Sites that aren't built for a remote
@@ -275,14 +313,51 @@ public sealed class WebPad
           addEventListener('mousemove', e => { if (show && ensure()) { ptr.style.left = e.clientX + 'px'; ptr.style.top = e.clientY + 'px'; } }, true);
           const editable = el => el && (el.isContentEditable || el.tagName === 'TEXTAREA' ||
             (el.tagName === 'INPUT' && !/^(button|submit|checkbox|radio|range|color|file|image|reset|hidden)$/i.test(el.type)));
-          document.addEventListener('focusin', e => {
-            const el = e.target;
-            if (!editable(el)) return;
+          const report = el => {
+            if (!visible(el)) return;
             const label = el.getAttribute('aria-label') || el.placeholder || el.name || '';
             const search = el.type === 'search' || /search|query|^q$/i.test((el.name || '') + ' ' + (el.id || '') + ' ' + label) || !!el.closest('form[role=search]');
             // A password field's contents never leave the page.
             const password = el.type === 'password';
-            post({ kind: 'text', label, value: password ? '' : (el.value || ''), search, password });
+            post({ kind: 'text', label, value: password ? '' : (el.value || ''), search, password, id: remember(el), max: el.maxLength > 0 ? el.maxLength : 0 });
+          };
+          // Passkeys ("Sign in with iPhone"): Windows shows its own window for them, which a
+          // full-screen Lounge kept on top would hide. Tell Lounge while one is open.
+          try {
+            const cc = navigator.credentials;
+            if (cc && !cc.__loungeWrapped) {
+              Object.defineProperty(cc, '__loungeWrapped', { value: true, enumerable: false });
+              for (const m of ['get', 'create']) {
+                const f = cc[m] && cc[m].bind(cc);
+                if (!f) continue;
+                cc[m] = function (o) {
+                  // Autofill suggestions (conditional mediation) open no window.
+                  if (!o || !o.publicKey || o.mediation === 'conditional') return f(o);
+                  post({ kind: 'passkey', on: true });
+                  // Self-checks: a stand-in that fails after a moment, so no Windows window opens.
+                  const p = window.__loungeNoPasskey
+                    ? new Promise((_, no) => setTimeout(() => no(new DOMException('self-check', 'NotAllowedError')), 1500))
+                    : f(o);
+                  p.then(() => post({ kind: 'passkey', on: false }), err => post({ kind: 'passkey', on: false, error: err ? String(err.name || '') + ': ' + String(err.message || err).slice(0, 200) : '' }));
+                  return p;
+                };
+              }
+            }
+          } catch (e) {}
+          // Letters typed on a real keyboard (Lounge itself only sends arrows, Enter and the like).
+          document.addEventListener('keydown', e => {
+            if (e.isTrusted && e.key && e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) post({ kind: 'physical' });
+          }, true);
+          document.addEventListener('focusin', e => {
+            // Inside a web component the event names the component; the path starts at the field.
+            const el = (e.composedPath && e.composedPath()[0]) || e.target;
+            if (editable(el)) report(el);
+          }, true);
+          // A click on a field that already has focus (a sign-in form focuses its first field
+          // when it opens, Apple's does) brings up the keyboard too: no focus change happens.
+          document.addEventListener('click', e => {
+            const el = (e.composedPath && e.composedPath()[0]) || e.target;
+            if (editable(el) && el === deep()) report(el);
           }, true);
         })();
         """;
@@ -405,6 +480,8 @@ public sealed class WebPad
         {
             _moveDirty = false;
             await Send("Input.dispatchMouseEvent", new { type = "mouseMoved", x = _x, y = _y });
+            try { await _web.ExecuteScriptAsync(FormattableString.Invariant($"window.__lounge && window.__lounge.at && window.__lounge.at({_x:0.#}, {_y:0.#})")); }
+            catch (Exception) { }
         } while (_moveDirty);
         _moveInFlight = false;
     }
